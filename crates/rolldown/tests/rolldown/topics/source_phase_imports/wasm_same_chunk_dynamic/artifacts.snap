@@ -1,22 +1,6 @@
 ---
 source: crates/rolldown_testing/src/integration_test.rs
 ---
-# warnings
-
-## INEFFECTIVE_DYNAMIC_IMPORT
-
-```text
-[INEFFECTIVE_DYNAMIC_IMPORT] add.wasm?phase=source is dynamically imported by early.js, main.js, other.js but also statically imported by main.js, dynamic import will not move module into another chunk.
-
-```
-
-## INEFFECTIVE_DYNAMIC_IMPORT
-
-```text
-[INEFFECTIVE_DYNAMIC_IMPORT] b.wasm?phase=source is dynamically imported by main.js, other.js but also statically imported by main.js, dynamic import will not move module into another chunk.
-
-```
-
 # Assets
 
 ## assets/b-DkMAU0Nf.wasm
@@ -44,7 +28,9 @@ var b_default = new WebAssembly.Module(readFileSync(new URL(new URL("assets/b-Dk
 function loadShadowed(add_default) {
 	return [add_default, Promise.resolve().then(() => add_default$1)];
 }
-const loadB = () => Promise.resolve().then(() => b_default);
+function loadB(b_default) {
+	return [b_default, Promise.resolve().then(() => b_exports).then((m) => m.default)];
+}
 const loadOther = () => import("./other.js");
 export { b_exports as a, b_default as i, loadOther as n, add_default$1 as o, loadShadowed as r, early as s, loadB as t };
 

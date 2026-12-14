@@ -1341,7 +1341,7 @@ impl GenerateStage<'_> {
       self.find_direct_same_chunk_source_phase_entries(chunk_graph, &facade_eliminations);
 
     for elimination in &facade_eliminations {
-      if direct_same_chunk_source_modules.contains(&elimination.entry_module_idx) {
+      if direct_same_chunk_source_modules.contains_key(&elimination.entry_module_idx) {
         continue;
       }
       self.narrow_namespace_stmt_to_used_symbols(
@@ -1416,7 +1416,7 @@ impl GenerateStage<'_> {
           );
         }
 
-        if direct_same_chunk_source_modules.contains(entry_module_idx) {
+        if direct_same_chunk_source_modules.contains_key(entry_module_idx) {
           continue;
         }
 
@@ -1433,6 +1433,7 @@ impl GenerateStage<'_> {
       }
       needs_export_all_helper
     });
+    chunk_graph.direct_same_chunk_source_phase_defaults.extend(direct_same_chunk_source_modules);
 
     Self::apply_common_chunk_merges(
       chunk_graph,
@@ -1450,16 +1451,21 @@ impl GenerateStage<'_> {
   }
 
   /// Dynamic entries merged into a chunk where every live dynamic importer is a same-chunk
-  /// `import.source()` that can read the module's `default` export directly, so no simulated
-  /// facade namespace object (`var x_exports = __exportAll(...)`) is needed.
+  /// `import.source()` that can read the module's local `default` export directly, so no simulated
+  /// facade namespace object (`var x_exports = __exportAll(...)`) is needed. Recorded on
+  /// `ChunkGraph::direct_same_chunk_source_phase_defaults` so deconfliction and finalization share
+  /// the exact same decision.
   /// See internal-docs/source-phase-imports/implementation.md.
   fn find_direct_same_chunk_source_phase_entries(
     &self,
     chunk_graph: &ChunkGraph,
     facade_eliminations: &[FacadeChunkElimination],
-  ) -> FxHashSet<ModuleIdx> {
-    let mut candidates: FxHashMap<ModuleIdx, ChunkIdx> = FxHashMap::default();
-    let strict_order = self.options.is_strict_execution_order_enabled();
+  ) -> FxHashMap<ModuleIdx, SymbolRef> {
+    if self.options.code_splitting.is_disabled() || self.options.is_strict_execution_order_enabled()
+    {
+      return FxHashMap::default();
+    }
+    let mut candidates: FxHashMap<ModuleIdx, (ChunkIdx, SymbolRef)> = FxHashMap::default();
     let dev_mode = self.options.is_dev_mode_enabled();
     let symbol_db = &self.link_output.symbol_db;
 
@@ -1486,18 +1492,6 @@ impl GenerateStage<'_> {
       {
         continue;
       }
-      // Under strict execution order, a module that statically imports normal modules may later
-      // receive `consumer_local_namespace_targets` without `insert_simulated_facade_namespace`.
-      if strict_order
-        && module.import_records.iter().any(|rec| {
-          rec.kind.is_static()
-            && rec
-              .resolved_module
-              .is_some_and(|dep| !self.link_output.module_table[dep].is_external())
-        })
-      {
-        continue;
-      }
       let Some(default_export) = meta.resolved_exports.get("default") else {
         continue;
       };
@@ -1506,16 +1500,17 @@ impl GenerateStage<'_> {
       }
       let canonical_ref = symbol_db.canonical_ref_for(default_export.symbol_ref);
       let resolved_ref = symbol_db.canonical_ref_resolving_namespace(default_export.symbol_ref);
-      if resolved_ref.owner != entry_idx
+      if resolved_ref != canonical_ref
+        || resolved_ref.owner != entry_idx
         || meta.is_inlined_json_key(module, symbol_db, canonical_ref)
       {
         continue;
       }
-      candidates.insert(entry_idx, elimination.to_chunk_idx);
+      candidates.insert(entry_idx, (elimination.to_chunk_idx, canonical_ref));
     }
 
     if candidates.is_empty() {
-      return FxHashSet::default();
+      return FxHashMap::default();
     }
 
     for (importer_idx, module) in self.link_output.module_table.iter_enumerated() {
@@ -1530,7 +1525,7 @@ impl GenerateStage<'_> {
         let Some(target) = rec.resolved_module else {
           continue;
         };
-        let Some(&host_chunk) = candidates.get(&target) else {
+        let Some(&(host_chunk, _)) = candidates.get(&target) else {
           continue;
         };
         if !self.is_live_dynamic_import(importer_idx, rec, target) {
@@ -1539,13 +1534,13 @@ impl GenerateStage<'_> {
         if !rec.is_source_phase() || importer_chunk != Some(host_chunk) {
           candidates.remove(&target);
           if candidates.is_empty() {
-            return FxHashSet::default();
+            return FxHashMap::default();
           }
         }
       }
     }
 
-    candidates.into_keys().collect()
+    candidates.into_iter().map(|(module_idx, (_, default_ref))| (module_idx, default_ref)).collect()
   }
 
   /// Merge the standalone runtime chunk into a safe existing host. Prefer a
