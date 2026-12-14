@@ -1842,12 +1842,19 @@ impl GenerateStage<'_> {
   /// `common.js` before the chunk of `init.js`, and `common.js` would read a global before
   /// `init.js` sets it.
   ///
-  /// The check sorts the imports of each importer of the host twice, with the `exec_order` of the
-  /// standalone layout and with the host first. When the two sorts differ, the check walks the
-  /// imports from the importer depth first with each sort (`chunk_evaluation_order`), and accepts
-  /// the host only when both walks give the same order. For example, a host that moves before a
-  /// chunk that it imports itself still evaluates after that chunk. The importers come from the
-  /// predicted static import edges, which also have the imports that the walk does not reach.
+  /// The check sorts the imports of each live chunk that imports the host or the runtime chunk
+  /// twice, with the `exec_order` of the standalone layout and with the host first. When the two
+  /// sorts differ, the check walks the imports from that chunk depth first with each sort
+  /// (`chunk_evaluation_order`), and accepts the host only when both walks give the same order.
+  /// For example, a host that moves before a chunk that it imports itself still evaluates after
+  /// that chunk. The importers come from the predicted static import edges, which also have the
+  /// imports that the walk does not reach.
+  ///
+  /// A chunk that imports the runtime chunk but not the host gets a direct import of the host for
+  /// the helpers. The hosted sort always includes that import. The standalone sort includes it
+  /// only when the host is harmless to load (`runtime_host_load_is_harmless`) or when only late
+  /// entries load that chunk, because the host already ran in that case. Then the check compares
+  /// only the order keys of the two layouts.
   ///
   /// An entry chunk skips the runtime module in its key, so it does not move while it stays an
   /// entry chunk. But `preserve_strict_entry_signatures` can later turn an entry chunk host into a
