@@ -1870,21 +1870,31 @@ impl GenerateStage<'_> {
       self.predicted_static_import_edges(chunk_graph, used_symbol_refs_builder)
     });
     let exec_order = |chunk_idx: ChunkIdx| chunk_graph.chunk_table[chunk_idx].exec_order;
-    // `chunk_importee_ranks` walks the modules of a chunk, so each chunk gets its ranks only once.
+    // `chunk_import_ranks` walks the modules of a chunk, so each chunk gets its ranks only once.
     let mut ranks = FxHashMap::default();
-    // The imports of a chunk in the order that `sort_chunk_importees` gives, with the runtime in its
-    // own chunk or in the host. The runtime chunk is not in the output when the runtime moves into
-    // the host, so neither order has it.
+    // A consumer can load the host only through a barrel until the merge adds a direct
+    // import for runtime helpers. Include that edge when simulating the hosted layout.
+    // A harmless host may load just for helpers (#10543). For it, compare the same
+    // edges under both order keys, as the final layout assertion does.
+    let harmless = LazyCell::new(|| {
+      self.runtime_host_load_is_harmless(host, chunk_graph, &self.link_output.module_table)
+    });
+    let adds_host = |idx: ChunkIdx| {
+      idx != host
+        && import_edges[idx].contains(&runtime_chunk_idx)
+        && !import_edges[idx].contains(&host)
+    };
     let mut sorted_importees = |chunk_idx: ChunkIdx, hosted: bool| {
       let mut importees = import_edges[chunk_idx]
         .iter()
         .copied()
         .filter(|&importee| importee != runtime_chunk_idx)
+        .chain((adds_host(chunk_idx) && (hosted || *harmless)).then_some(host))
         .collect::<Vec<_>>();
       if importees.len() > 1 {
         let ranks = ranks
           .entry(chunk_idx)
-          .or_insert_with(|| self.chunk_importee_ranks(chunk_graph, chunk_idx, import_edges));
+          .or_insert_with(|| self.chunk_import_ranks(chunk_graph, chunk_idx, import_edges));
         if hosted {
           sort_chunk_importees_by(
             &mut importees,
@@ -1898,11 +1908,14 @@ impl GenerateStage<'_> {
       importees
     };
     import_edges.iter_enumerated().all(|(importer, importees)| {
-      if importer == host || !importees.contains(&host) || !chunk_graph.chunk_is_live(importer) {
+      if importer == host
+        || !(importees.contains(&host) || importees.contains(&runtime_chunk_idx))
+        || !chunk_graph.chunk_is_live(importer)
+      {
         return true;
       }
       let standalone = sorted_importees(importer, false);
-      if standalone.len() < 2 || standalone == sorted_importees(importer, true) {
+      if standalone == sorted_importees(importer, true) {
         return true;
       }
       let standalone =
@@ -2156,7 +2169,7 @@ impl GenerateStage<'_> {
 
   /// Pushes the target of every static import record of a module, also a record that tree shaking
   /// drops.
-  fn push_static_import_targets(
+  pub(super) fn push_static_import_targets(
     module_table: &ModuleTable,
     module_idx: ModuleIdx,
     targets: &mut Vec<ModuleIdx>,
@@ -2180,7 +2193,7 @@ impl GenerateStage<'_> {
   ///
   /// Every consumer imports the dominator for helpers. The search has two steps:
   /// 1. Follow only the imports that the output keeps (`push_kept_static_importees`, the rule of
-  ///    `chunk_importee_ranks`). Every consumer already loads such a dominator, so the helper
+  ///    `chunk_import_ranks`). Every consumer already loads such a dominator, so the helper
   ///    import adds no chunk load.
   /// 2. Follow every static import record, also a record that tree shaking drops, and accept the
   ///    dominator only when its load is harmless (`runtime_host_load_is_harmless`). A consumer that
