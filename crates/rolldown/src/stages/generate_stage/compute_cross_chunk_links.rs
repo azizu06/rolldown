@@ -45,8 +45,17 @@ type IndexImportsFromOtherChunks =
 /// it imports, in one sequence (`GenerateStage::chunk_import_ranks`).
 #[derive(Default)]
 struct ChunkImportRanks {
-  chunks: FxHashMap<ChunkIdx, u32>,
+  chunks: ChunkImporteeRanks,
   externals: FxHashMap<ModuleIdx, u32>,
+}
+
+/// The order of the chunk imports of a chunk that `sort_chunk_importees_by` uses.
+#[derive(Default)]
+pub(super) struct ChunkImporteeRanks {
+  ranks: FxHashMap<ChunkIdx, u32>,
+  /// Each chunk without a rank that the chunk imports for a binding that a kept import of a module
+  /// in another chunk re-exports, with that other chunk (`GenerateStage::push_barrel_owners`).
+  barrel_owners: FxHashMap<ChunkIdx, ChunkIdx>,
 }
 
 /// A chunk is loaded through `import('./chunk.js')`, whose promise resolves with the chunk's
@@ -341,7 +350,7 @@ impl GenerateStage<'_> {
               .filter(|module_idx| !imports_from_external_modules.contains_key(module_idx)),
           )
           .collect_vec();
-        sort_chunk_importees_by(
+        sort_importees_by(
           &mut static_imports,
           |module_idx| self.link_output.module_table[module_idx].exec_order(),
           index_import_ranks[chunk_idx.index()].as_ref().map(|ranks| &ranks.externals),
@@ -493,7 +502,7 @@ impl GenerateStage<'_> {
     &self,
     chunk_graph: &ChunkGraph,
     chunk_idx: ChunkIdx,
-  ) -> FxHashMap<ChunkIdx, u32> {
+  ) -> ChunkImporteeRanks {
     self.chunk_import_ranks(chunk_graph, chunk_idx).chunks
   }
 
@@ -558,6 +567,9 @@ impl GenerateStage<'_> {
       }
     };
     let mut walked = 0;
+    // `None` when a module of the chunk fails the check of `push_barrel_owners`. The strict path
+    // keeps the `exec_order` sort of chunk importees, so it does not need them.
+    let mut barrel_owners = (!self.options.is_strict_execution_order_enabled()).then(Vec::new);
     while let Some(module_idx) = stack.pop() {
       if !visited.insert(module_idx) {
         continue;
@@ -571,6 +583,11 @@ impl GenerateStage<'_> {
           // The runtime only imports helper externals such as `node:module`, which keep their
           // `exec_order` position.
           if module_idx != runtime_idx {
+            if let Some(owners) = &mut barrel_owners
+              && !self.push_barrel_owners(chunk_graph, chunk_idx, module_idx, owners)
+            {
+              barrel_owners = None;
+            }
             self.push_kept_static_importees(module_idx, &mut importees);
             stack.extend(importees.drain(..).rev());
           }
@@ -589,7 +606,119 @@ impl GenerateStage<'_> {
         return ChunkImportRanks::default();
       }
     }
-    ChunkImportRanks { chunks: ranks, externals: external_ranks }
+    // An owner can come through more than one barrel. The source runs it at the barrel that the walk
+    // ranks first. See internal-docs/code-splitting/implementation.md#chunk-import-order.
+    let mut selected_barrel_owners = FxHashMap::default();
+    for (owner, barrel) in barrel_owners.into_iter().flatten() {
+      let Some(&barrel_rank) = ranks.get(&barrel) else {
+        continue;
+      };
+      if ranks.contains_key(&owner) {
+        continue;
+      }
+      selected_barrel_owners
+        .entry(owner)
+        .and_modify(|selected: &mut ChunkIdx| {
+          if barrel_rank < ranks[selected] {
+            *selected = barrel;
+          }
+        })
+        .or_insert(barrel);
+    }
+    // The chunks that each barrel chunk imports, as `chunk_imports_chunk` finds them. A barrel chunk
+    // can lead to many owners, so the set is built one time for each barrel chunk.
+    let mut barrel_importee_chunks = FxHashMap::<ChunkIdx, FxHashSet<ChunkIdx>>::default();
+    selected_barrel_owners.retain(|&owner, &mut barrel| {
+      // A module without side effects can run in the source through an import that tree shaking
+      // removes, for example in the chunk of a module that the walk ranks before the barrel. That
+      // chunk does not load it in the output, so it keeps its position
+      // (`code_splitting/chunk_import_source_order_kept_barrel_pure_owner`). The check skips the
+      // runtime module, so that the answer does not change when the runtime moves into the chunk
+      // after `runtime_host_keeps_evaluation_order`
+      // (`code_splitting/chunk_import_source_order_kept_barrel_runtime_host`).
+      chunk_graph.chunk_table[owner].modules.iter().all(|&module_idx| {
+        module_idx == runtime_idx || module_table[module_idx].side_effects().has_side_effects()
+      })
+        // The barrel chunk runs the owner in the order of its own imports. It can load other modules
+        // before the owner, so the owner goes after it, and only when it loads the owner
+        // (`code_splitting/chunk_import_source_order_kept_barrel_tree_shaken_reexport`).
+        && barrel_importee_chunks
+          .entry(barrel)
+          .or_insert_with(|| {
+            let mut importees = vec![];
+            for &module_idx in &chunk_graph.chunk_table[barrel].modules {
+              self.push_kept_static_importees(module_idx, &mut importees);
+            }
+            importees.into_iter().filter_map(|importee| chunk_graph.module_to_chunk[importee]).collect()
+          })
+          .contains(&owner)
+    });
+    ChunkImportRanks {
+      chunks: ChunkImporteeRanks { ranks, barrel_owners: selected_barrel_owners },
+      externals: external_ranks,
+    }
+  }
+
+  /// Pushes `(owner, barrel)` for each binding that a module imports through a kept import of a
+  /// module in another chunk, the barrel chunk: the chunk of the module that declares the binding,
+  /// and the barrel chunk. In the source, the declaring module runs as part of the import of the
+  /// barrel module, unless it ran before. The walk stops at the barrel chunk, so it does not rank
+  /// the declaring chunk, and that chunk keeps its `exec_order` position. Another entry can give it
+  /// an earlier position than the imports before the barrel chunk
+  /// (`code_splitting/chunk_import_source_order_kept_barrel`).
+  ///
+  /// Returns `false` when the walk can miss an earlier place where the source runs a module: an
+  /// import that tree shaking removes (`push_kept_static_importees` follows only the declaring
+  /// modules of its bindings, `code_splitting/chunk_import_source_order_kept_barrel_tree_shaken_import`),
+  /// and `import defer`. Also for a binding of an external module, which the chunk imports directly
+  /// with its `exec_order` position among the external imports.
+  fn push_barrel_owners(
+    &self,
+    chunk_graph: &ChunkGraph,
+    chunk_idx: ChunkIdx,
+    module_idx: ModuleIdx,
+    owners: &mut Vec<(ChunkIdx, ChunkIdx)>,
+  ) -> bool {
+    let module_table = &self.link_output.module_table;
+    let Some(module) = module_table[module_idx].as_normal() else {
+      return true;
+    };
+    let mut is_kept = self.kept_importee(module_idx);
+    for record in &module.import_records {
+      if record.kind.is_static()
+        && let Some(importee) = record.resolved_module
+        && (record.is_defer_phase() || !is_kept(importee))
+      {
+        return false;
+      }
+    }
+    let symbol_db = &self.link_output.symbol_db;
+    for named_import in module.named_imports.values() {
+      let record = &module.import_records[named_import.record_idx];
+      let Some(barrel) = record
+        .resolved_module
+        .filter(|_| record.kind.is_static())
+        .and_then(|importee| chunk_graph.module_to_chunk[importee])
+        .filter(|&barrel| barrel != chunk_idx)
+      else {
+        continue;
+      };
+      let canonical_ref = symbol_db.canonical_ref_for(named_import.imported_as);
+      let namespace_owner =
+        symbol_db.get(canonical_ref).namespace_alias.as_ref().map(|ns| ns.namespace_ref.owner);
+      for owner in std::iter::once(canonical_ref.owner).chain(namespace_owner) {
+        if module_table[owner].is_external() {
+          return false;
+        }
+        if let Some(owner_chunk) = chunk_graph.module_to_chunk[owner]
+          && owner_chunk != barrel
+          && owner_chunk != chunk_idx
+        {
+          owners.push((owner_chunk, barrel));
+        }
+      }
+    }
+    true
   }
 
   /// Whether the code of a chunk imports another chunk: a module of the chunk has a static import
@@ -908,7 +1037,7 @@ impl GenerateStage<'_> {
     &self,
     chunk_graph: &ChunkGraph,
     index_sorted_cross_chunk_imports: &[Vec<ChunkIdx>],
-    index_importee_ranks: &[Option<&FxHashMap<ChunkIdx, u32>>],
+    index_importee_ranks: &[Option<&ChunkImporteeRanks>],
   ) {
     if self.options.is_strict_execution_order_enabled() {
       return;
@@ -3685,7 +3814,7 @@ fn is_empty_entry_facade_with_star(chunk: &rolldown_common::Chunk) -> bool {
 fn sort_chunk_importees(
   chunk_graph: &ChunkGraph,
   importees: &mut [ChunkIdx],
-  ranks: Option<&FxHashMap<ChunkIdx, u32>>,
+  ranks: Option<&ChunkImporteeRanks>,
 ) {
   sort_chunk_importees_by(
     importees,
@@ -3695,8 +3824,66 @@ fn sort_chunk_importees(
 }
 
 /// The sort of `sort_chunk_importees` with any order key in the place of `exec_order`. The runtime
-/// host check `runtime_host_keeps_evaluation_order` sorts with the key that a host would get.
-pub(super) fn sort_chunk_importees_by<T: Copy + Eq + Hash, K: Ord>(
+/// host check `runtime_host_keeps_evaluation_order` sorts with the key that a host would get. After
+/// the sort, each barrel owner moves right after its barrel chunk (`move_barrel_owners`).
+pub(super) fn sort_chunk_importees_by<K: Ord>(
+  importees: &mut [ChunkIdx],
+  key: impl Fn(ChunkIdx) -> K,
+  ranks: Option<&ChunkImporteeRanks>,
+) {
+  sort_importees_by(importees, key, ranks.map(|ranks| &ranks.ranks));
+  if let Some(ranks) = ranks
+    && !ranks.barrel_owners.is_empty()
+  {
+    move_barrel_owners(importees, ranks);
+  }
+}
+
+/// Moves each barrel owner (`ChunkImporteeRanks::barrel_owners`) right after its barrel chunk. The
+/// barrel chunk loads the owner, so the owner then runs where the barrel chunk runs it, in the
+/// order of the barrel chunk's own imports. An owner moves only when it comes before its barrel
+/// chunk and each importee between them has a position from the source: a rank, or an owner that
+/// moves too. An importee without a rank keeps its `exec_order` position, and it can need the owner
+/// to run first.
+/// See internal-docs/code-splitting/implementation.md#chunk-import-order.
+fn move_barrel_owners(importees: &mut [ChunkIdx], ranks: &ChunkImporteeRanks) {
+  let positions = importees
+    .iter()
+    .enumerate()
+    .map(|(index, &importee)| (importee, index))
+    .collect::<FxHashMap<_, _>>();
+  // From the last importee to the first, so that the importees after an owner have their decision.
+  let mut moves = vec![false; importees.len()];
+  for index in (0..importees.len()).rev() {
+    if let Some(barrel) = ranks.barrel_owners.get(&importees[index])
+      && let Some(&barrel_index) = positions.get(barrel)
+    {
+      moves[index] = barrel_index > index
+        && (index + 1..barrel_index)
+          .all(|between| moves[between] || ranks.ranks.contains_key(&importees[between]));
+    }
+  }
+  if !moves.contains(&true) {
+    return;
+  }
+  let mut owners_after = FxHashMap::<ChunkIdx, Vec<ChunkIdx>>::default();
+  for (&importee, _) in importees.iter().zip(&moves).filter(|(_, moves)| **moves) {
+    owners_after.entry(ranks.barrel_owners[&importee]).or_default().push(importee);
+  }
+  let sorted = importees
+    .iter()
+    .zip(&moves)
+    .filter(|(_, moves)| !**moves)
+    .flat_map(|(&importee, _)| {
+      std::iter::once(importee).chain(owners_after.remove(&importee).into_iter().flatten())
+    })
+    .collect::<Vec<_>>();
+  importees.copy_from_slice(&sorted);
+}
+
+/// Sorts importees by `key`. Then the importees that `ranks` contains get rank order, in the
+/// positions that they already have. The other importees keep their positions.
+fn sort_importees_by<T: Copy + Eq + Hash, K: Ord>(
   importees: &mut [T],
   key: impl Fn(T) -> K,
   ranks: Option<&FxHashMap<T, u32>>,
@@ -3731,7 +3918,7 @@ fn interleave_static_imports(
   external_imports: &[ModuleIdx],
   ranks: Option<&ChunkImportRanks>,
 ) -> Vec<StaticImport> {
-  let chunk_key = |chunk_idx| ranks.and_then(|ranks| ranks.chunks.get(&chunk_idx).copied());
+  let chunk_key = |chunk_idx| ranks.and_then(|ranks| ranks.chunks.ranks.get(&chunk_idx).copied());
   let external_key = |module_idx| ranks.and_then(|ranks| ranks.externals.get(&module_idx).copied());
   let mut static_imports = Vec::with_capacity(chunk_imports.len() + external_imports.len());
   let (mut chunk_imports, mut external_imports) = (

@@ -1,0 +1,13 @@
+{
+  "config": {
+    "input": [
+      { "name": "barrel", "import": "barrel.js" },
+      { "name": "e1", "import": "e1.js" },
+      { "name": "e2", "import": "e2.js" },
+      { "name": "eff2", "import": "eff2.js" },
+      { "name": "g", "import": "g.js" },
+      { "name": "h", "import": "h.js" }
+    ]
+  },
+  "snapshot": false
+}
