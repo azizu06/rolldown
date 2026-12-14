@@ -1512,6 +1512,7 @@ impl GenerateStage<'_> {
             runtime_chunk_idx,
             used_symbol_refs_builder,
             &mut import_edges,
+            None,
           )
         });
         (host, Some(runtime_chunk.bits.clone()))
@@ -1528,8 +1529,7 @@ impl GenerateStage<'_> {
             self.push_kept_static_importees(module_idx, targets);
           })
         });
-        // The two checks below can both need the late entries. `late_entries` keeps them, so the
-        // cascade calculates them at most once.
+        // Share the late-entry proof between the coverage and order checks.
         let mut late_entries = None;
         let runtime_chunk_bits = self.runtime_bits_covering_consumers(
           chunk_graph,
@@ -1580,6 +1580,7 @@ impl GenerateStage<'_> {
               runtime_chunk_idx,
               used_symbol_refs_builder,
               &mut import_edges,
+              late_entries.as_ref(),
             )
           })
           .or_else(|| {
@@ -1619,6 +1620,7 @@ impl GenerateStage<'_> {
                     runtime_chunk_idx,
                     used_symbol_refs_builder,
                     &mut import_edges,
+                    late_entries.as_ref(),
                   )
               })
           });
@@ -1860,6 +1862,7 @@ impl GenerateStage<'_> {
     runtime_chunk_idx: ChunkIdx,
     used_symbol_refs_builder: &UsedSymbolRefsBuilder,
     import_edges: &mut Option<IndexVec<ChunkIdx, FxHashSet<ChunkIdx>>>,
+    late_entries: Option<&BitSet>,
   ) -> bool {
     if self.options.is_strict_execution_order_enabled()
       || !matches!(chunk_graph.chunk_table[host].kind, ChunkKind::Common)
@@ -1874,8 +1877,8 @@ impl GenerateStage<'_> {
     let mut ranks = FxHashMap::default();
     // A consumer can load the host only through a barrel until the merge adds a direct
     // import for runtime helpers. Include that edge when simulating the hosted layout.
-    // A harmless host may load just for helpers (#10543). For it, compare the same
-    // edges under both order keys, as the final layout assertion does.
+    // A late consumer starts after the host ran. As for a harmless host (#10543),
+    // include the helper edge in both layouts and still compare the two order keys.
     let harmless = LazyCell::new(|| {
       self.runtime_host_load_is_harmless(host, chunk_graph, &self.link_output.module_table)
     });
@@ -1885,11 +1888,16 @@ impl GenerateStage<'_> {
         && !import_edges[idx].contains(&host)
     };
     let mut sorted_importees = |chunk_idx: ChunkIdx, hosted: bool| {
+      let include_host = adds_host(chunk_idx)
+        && (hosted
+          || late_entries
+            .is_some_and(|late| chunk_graph.chunk_table[chunk_idx].bits.is_subset(late))
+          || *harmless);
       let mut importees = import_edges[chunk_idx]
         .iter()
         .copied()
         .filter(|&importee| importee != runtime_chunk_idx)
-        .chain((adds_host(chunk_idx) && (hosted || *harmless)).then_some(host))
+        .chain(include_host.then_some(host))
         .collect::<Vec<_>>();
       if importees.len() > 1 {
         let ranks = ranks
